@@ -1,4 +1,5 @@
 # daisy-sdk
+The toolkit for running [https://daisyhq.com](https://daisyhq.com/?utm_source=github&utm_medium=readme&utm_content=daisy-sdk).
 
 ## Quickstart (for Daisy users)
 
