@@ -90,12 +90,30 @@ def collect_project_config_paths(cfg: dict[str, Any]) -> list[str]:
                 path = entry.get("path")
                 if isinstance(path, str):
                     paths.append(path)
+                bi_paths = entry.get("bi_paths")
+                if isinstance(bi_paths, list):
+                    for bi_entry in bi_paths:
+                        if isinstance(bi_entry, str):
+                            paths.append(bi_entry)
+                        elif isinstance(bi_entry, dict):
+                            bi_path = bi_entry.get("path") or bi_entry.get("project_path")
+                            if isinstance(bi_path, str):
+                                paths.append(bi_path)
 
     for _, section in cfg.items():
         if isinstance(section, dict):
             path = section.get("project_path")
             if isinstance(path, str):
                 paths.append(path)
+            bi_paths = section.get("bi_paths")
+            if isinstance(bi_paths, list):
+                for bi_entry in bi_paths:
+                    if isinstance(bi_entry, str):
+                        paths.append(bi_entry)
+                    elif isinstance(bi_entry, dict):
+                        bi_path = bi_entry.get("path") or bi_entry.get("project_path")
+                        if isinstance(bi_path, str):
+                            paths.append(bi_path)
 
     seen: set[str] = set()
     unique_paths: list[str] = []
@@ -112,6 +130,12 @@ def build_command(
     project_config_path: Path,
     run: bool,
     platform: str | None,
+    *,
+    container_name: str | None = None,
+    detach: bool = False,
+    env: dict[str, str] | None = None,
+    pull: bool = True,
+    print_command: bool = False,
 ) -> list[str]:
     home = Path.home()
     daisy_dir = home / ".daisy"
@@ -126,13 +150,41 @@ def build_command(
         volumes.append(("-v", f"{path}:{path}"))
 
     flat_vols = [arg for pair in volumes for arg in pair]
+    env_args: list[str] = []
+    for key, value in (env or {}).items():
+        env_args.extend(["-e", f"{key}={value}"])
+
     platform_args: list[str] = []
     if platform:
         platform_args = ["--platform", platform]
-    cmd = ["docker", "run", "--rm", *platform_args, "-p", f"{port}:80", *flat_vols, tag]
+    name_args: list[str] = []
+    if container_name:
+        name_args = ["--name", container_name]
+    detach_args: list[str] = ["-d"] if detach else []
+    pull_args: list[str] = []
+    if not pull:
+        pull_args = ["--pull", "never"]
+    add_host_args = ["--add-host", "host.docker.internal:host-gateway"]
 
-    print("Docker run command:")
-    print(" ".join(shlex.quote(part) for part in cmd))
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        *detach_args,
+        *platform_args,
+        *pull_args,
+        *add_host_args,
+        "-p",
+        f"{port}:80",
+        *name_args,
+        *env_args,
+        *flat_vols,
+        tag,
+    ]
+
+    if print_command:
+        print("Docker run command:")
+        print(" ".join(shlex.quote(part) for part in cmd))
 
     if run:
         subprocess.run(cmd, check=True)
@@ -171,7 +223,7 @@ def run_existing(image: str) -> None:
     _docker_run(image)
 
 
-def fetch_and_run(access_token: str) -> str:
+def fetch_image(access_token: str) -> str:
     print("Fetching image link...")
     presigned_url = _get_presigned_url(access_token)
     print("Image link received.")
@@ -183,7 +235,11 @@ def fetch_and_run(access_token: str) -> str:
         print("Loading image into Docker...")
         image = _docker_load(tar_path)
         print(f"Image loaded: {image}")
+    return image
 
+
+def fetch_and_run(access_token: str) -> str:
+    image = fetch_image(access_token)
     print("Starting container at http://localhost:8080 ...")
     _docker_run(image)
     return image
