@@ -10,6 +10,7 @@ from typing import Any
 
 import requests
 import typer
+import yaml
 
 from daisy_sdk.auth import get_valid_access_token
 from daisy_sdk.constants import (
@@ -22,9 +23,11 @@ from daisy_sdk.constants import (
 )
 from daisy_sdk.container import container_running, describe_container
 from daisy_sdk.image import fetch_image, find_existing_image
-from daisy_sdk.utils import DEFAULT_PROJECT_CONFIG_PATH, DEFAULT_TOKEN_PATH, write_toml
+from daisy_sdk.utils import DEFAULT_PROJECT_CONFIG_PATH, DEFAULT_TOKEN_PATH, read_toml, write_toml
 
 app = typer.Typer(add_completion=False, invoke_without_command=True)
+projects_app = typer.Typer(help="Manage Daisy projects.", add_completion=False)
+app.add_typer(projects_app, name="projects")
 
 
 @app.callback(invoke_without_command=True)
@@ -44,6 +47,191 @@ def _restart_url(host: str, port: int) -> str:
 
 def _shutdown_url(host: str, port: int) -> str:
     return f"http://{host}:{port}/shutdown"
+
+
+def _load_yaml(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def _validate_existing_absolute_path(raw_path: str) -> tuple[Path | None, str | None]:
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute():
+        return None, "Path must be absolute."
+    if not path.exists():
+        return None, f"Path does not exist: {path}"
+    return path, None
+
+
+def _load_dbt_project(project_path: Path) -> tuple[str | None, str | None, str | None]:
+    dbt_project_path = project_path / "dbt_project.yml"
+    if not dbt_project_path.exists():
+        return None, None, f"Could not find {dbt_project_path}"
+
+    try:
+        data = _load_yaml(dbt_project_path)
+    except yaml.YAMLError as exc:
+        return None, None, f"Could not parse {dbt_project_path}: {exc}"
+
+    if not isinstance(data, dict):
+        return None, None, f"Found {dbt_project_path}, but it does not contain a valid mapping"
+
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None, None, "Found dbt_project.yml, but it does not contain a valid `name`"
+
+    profile = data.get("profile")
+    if not isinstance(profile, str) or not profile.strip():
+        return None, None, "Found dbt_project.yml, but it does not contain a valid `profile`"
+
+    return name.strip(), profile.strip(), None
+
+
+def _dbt_profiles_path() -> Path:
+    return Path.home() / ".dbt" / "profiles.yml"
+
+
+def _load_profile_targets(project_path: Path, profile_name: str) -> tuple[list[str] | None, str | None]:
+    candidate_paths = [project_path / "profiles.yml", _dbt_profiles_path()]
+
+    for candidate_path in candidate_paths:
+        if not candidate_path.exists():
+            continue
+        try:
+            data = _load_yaml(candidate_path)
+        except yaml.YAMLError as exc:
+            return None, f"Could not parse {candidate_path}: {exc}"
+        if not isinstance(data, dict):
+            continue
+        profile = data.get(profile_name)
+        if not isinstance(profile, dict):
+            continue
+        outputs = profile.get("outputs")
+        if not isinstance(outputs, dict):
+            return None, f"Profile `{profile_name}` has no available targets"
+        targets = [name for name, value in outputs.items() if isinstance(name, str) and isinstance(value, dict)]
+        if not targets:
+            return None, f"Profile `{profile_name}` has no available targets"
+        return targets, None
+
+    searched = "\n".join(f"- {path}" for path in candidate_paths)
+    return None, f"Could not find profile `{profile_name}` in:\n{searched}"
+
+
+def _prompt_for_project_path() -> tuple[Path, str, str, list[str]]:
+    while True:
+        raw_path = typer.prompt("Project path (absolute)")
+        project_path, error = _validate_existing_absolute_path(raw_path)
+        if error:
+            typer.echo(error)
+            continue
+        assert project_path is not None
+
+        project_name, profile_name, error = _load_dbt_project(project_path)
+        if error:
+            typer.echo(error)
+            continue
+        assert project_name is not None
+        assert profile_name is not None
+        typer.echo(f"\nFound dbt project: {project_name}")
+        typer.echo(f"Found dbt profile: {profile_name}")
+
+        targets, error = _load_profile_targets(project_path, profile_name)
+        if error:
+            typer.echo(error)
+            continue
+        assert targets is not None
+        return project_path, project_name, profile_name, targets
+
+
+def _prompt_for_profile_target(profile_name: str, targets: list[str]) -> str:
+    typer.echo(f"\nAvailable profile targets for `{profile_name}`:")
+    for index, target in enumerate(targets, start=1):
+        typer.echo(f"  {index}. {target}")
+
+    while True:
+        selection = typer.prompt("\nProfile target").strip()
+        if selection.isdigit():
+            choice_index = int(selection)
+            if 1 <= choice_index <= len(targets):
+                return targets[choice_index - 1]
+        elif selection in targets:
+            return selection
+        typer.echo(f"Invalid target. Choose one of: {', '.join(targets)}")
+
+
+def _prompt_for_bi_paths() -> list[str]:
+    bi_paths: list[str] = []
+    add_bi = typer.confirm("Add a BI path?", default=False)
+    while add_bi:
+        while True:
+            raw_path = typer.prompt("BI path (absolute)")
+            bi_path, error = _validate_existing_absolute_path(raw_path)
+            if error:
+                typer.echo(error)
+                continue
+            assert bi_path is not None
+            bi_paths.append(str(bi_path))
+            break
+        add_bi = typer.confirm("Add another BI path?", default=False)
+    return bi_paths
+
+
+def _format_project_preview(project_name: str, entry: dict[str, Any]) -> str:
+    lines = [f"[{project_name}]"]
+    lines.append(f'project_path = "{entry["project_path"]}"')
+    lines.append(f'project_type = "{entry["project_type"]}"')
+    lines.append(f'profile_target = "{entry["profile_target"]}"')
+    bi_paths = entry.get("bi_paths")
+    if isinstance(bi_paths, list) and bi_paths:
+        formatted_paths = ", ".join(f'"{path}"' for path in bi_paths)
+        lines.append(f"bi_paths = [{formatted_paths}]")
+    return "\n".join(lines)
+
+
+@projects_app.command("add")
+def add_project() -> None:
+    """Add a dbt project entry to ~/.daisy/projects.toml using interactive prompts."""
+    try:
+        typer.echo(f"Adding a project to {DEFAULT_PROJECT_CONFIG_PATH}\n")
+        project_path, project_name, profile_name, targets = _prompt_for_project_path()
+        profile_target = _prompt_for_profile_target(profile_name, targets)
+        typer.echo()
+        bi_paths = _prompt_for_bi_paths()
+
+        entry: dict[str, Any] = {
+            "project_path": str(project_path),
+            "project_type": "dbt",
+            "profile_target": profile_target,
+        }
+        if bi_paths:
+            entry["bi_paths"] = bi_paths
+
+        typer.echo("\nProject to save:\n")
+        typer.echo(_format_project_preview(project_name, entry))
+        typer.echo()
+
+        if not typer.confirm("Save this project?", default=True):
+            typer.echo("Aborted. No changes written.")
+            raise typer.Exit()
+
+        data = read_toml(DEFAULT_PROJECT_CONFIG_PATH)
+        if project_name in data:
+            typer.echo(
+                f"A project named '{project_name}' already exists in {DEFAULT_PROJECT_CONFIG_PATH}"
+            )
+            if not typer.confirm("Overwrite existing project?", default=False):
+                typer.echo("Aborted. No changes written.")
+                raise typer.Exit()
+            data = read_toml(DEFAULT_PROJECT_CONFIG_PATH)
+
+        data[project_name] = entry
+        write_toml(DEFAULT_PROJECT_CONFIG_PATH, data)
+        typer.echo(f"\nSaved project '{project_name}' to {DEFAULT_PROJECT_CONFIG_PATH}")
+        typer.echo("Tip: restart Daisy to pick up new mounts if it is already running.")
+    except KeyboardInterrupt:
+        typer.echo("\nAborted. No changes written.")
+        raise typer.Exit(code=1)
 
 
 def check_health(control_host: str, control_port: int) -> dict[str, Any] | None:
